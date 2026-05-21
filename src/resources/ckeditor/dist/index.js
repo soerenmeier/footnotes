@@ -1,4 +1,4 @@
-import { Plugin, Widget, toWidget, Command, ContextualBalloon, ButtonView, clickOutsideHandler, View } from 'ckeditor5';
+import { Plugin, Widget, toWidget, Command, ContextualBalloon, ButtonView, clickOutsideHandler, ClassicEditor, Essentials, Paragraph, Bold, Italic, Link, Subscript, Superscript, View } from 'ckeditor5';
 
 class InsertFootnoteCommand extends Command {
     refresh() {
@@ -316,8 +316,8 @@ class FootnotesActionsView extends View {
     constructor(locale){
         super(locale);
         const t = this.t;
-        const bind = this.bindTemplate;
-        this.inputValue = '';
+        this.bindTemplate;
+        this.nestedEditor = null;
         this.saveButtonView = new ButtonView(locale);
         this.removeButtonView = new ButtonView(locale);
         this.cancelButtonView = new ButtonView(locale);
@@ -354,35 +354,19 @@ class FootnotesActionsView extends View {
                 class: [
                     'ck',
                     'ck-footnotes-actions'
-                ]
+                ],
+                style: {
+                    minWidth: '300px',
+                    padding: 'var(--ck-spacing-standard)'
+                }
             },
             children: [
                 {
-                    tag: 'input',
+                    tag: 'div',
                     attributes: {
                         class: [
-                            'ck',
-                            'ck-input',
-                            'ck-footnotes-actions-input'
-                        ],
-                        type: 'text',
-                        placeholder: t('Footnote text'),
-                        value: bind.to('inputValue')
-                    },
-                    on: {
-                        input: bind.to((evt)=>{
-                            this.inputValue = evt.target.value;
-                        }),
-                        keydown: bind.to((evt)=>{
-                            if (evt.key === 'Enter') {
-                                this.fire('submit');
-                                evt.preventDefault();
-                            }
-                            if (evt.key === 'Escape') {
-                                this.fire('cancel');
-                                evt.preventDefault();
-                            }
-                        })
+                            'ck-footnotes-editor-container'
+                        ]
                     }
                 },
                 this.buttonsView
@@ -390,16 +374,12 @@ class FootnotesActionsView extends View {
         });
     }
     focusInput() {
-        this.element.querySelector('.ck-footnotes-actions-input')?.focus();
-    }
-    setInputValue(value) {
-        this.inputValue = value;
-        if (this.element) {
-            const input = this.element.querySelector('.ck-footnotes-actions-input');
-            if (input) {
-                input.value = value;
-            }
+        if (this.nestedEditor) {
+            this.nestedEditor.focus();
         }
+    }
+    getEditorContainer() {
+        return this.element.querySelector('.ck-footnotes-editor-container');
     }
     destroy() {
         super.destroy();
@@ -457,9 +437,19 @@ class FootnotesUI extends Plugin {
         clickOutsideHandler({
             emitter: this._actionsView,
             activator: ()=>this._isActionsVisible,
-            contextElements: ()=>[
+            contextElements: ()=>{
+                const elements = [
                     this._balloon.view.element
-                ],
+                ];
+                // Also allow clicks inside the nested editor's balloon (like the link popup)
+                if (this._actionsView.nestedEditor) {
+                    const nestedBalloon = this._actionsView.nestedEditor.plugins.get(ContextualBalloon);
+                    if (nestedBalloon && nestedBalloon.view.element) {
+                        elements.push(nestedBalloon.view.element);
+                    }
+                }
+                return elements;
+            },
             callback: ()=>{
                 this._hideActionsBalloon();
             }
@@ -487,19 +477,11 @@ class FootnotesUI extends Plugin {
     _createActionsView() {
         const editor = this.editor;
         const actionsView = new FootnotesActionsView(editor.locale);
-        this.listenTo(actionsView, 'submit', ()=>{
-            this._runForSelectedFootnote(()=>{
-                editor.execute('updateFootnoteText', {
-                    text: actionsView.inputValue
-                });
-            });
-            this._hideActionsBalloon();
-            editor.editing.view.focus();
-        });
         this.listenTo(actionsView.saveButtonView, 'execute', ()=>{
             this._runForSelectedFootnote(()=>{
+                const text = actionsView.nestedEditor ? actionsView.nestedEditor.getData() : '';
                 editor.execute('updateFootnoteText', {
-                    text: actionsView.inputValue
+                    text: text
                 });
             });
             this._hideActionsBalloon();
@@ -528,17 +510,65 @@ class FootnotesUI extends Plugin {
             return;
         }
         this._selectedFootnote = footnote;
-        this._actionsView.setInputValue(footnote.getAttribute('footnoteText') || '');
+        const existingText = footnote.getAttribute('footnoteText') || '';
         if (this._isActionsVisible) {
             this._refreshBalloonPosition();
-            this._actionsView.focusInput();
+            if (this._actionsView.nestedEditor) {
+                this._actionsView.nestedEditor.setData(existingText);
+                this._actionsView.nestedEditor.focus();
+            }
             return;
         }
         this._balloon.add({
             view: this._actionsView,
             position: this._getBalloonPositionData()
         });
-        this._actionsView.focusInput();
+        const container = this._actionsView.getEditorContainer();
+        if (container && !this._actionsView.nestedEditor) {
+            ClassicEditor.create(container, {
+                plugins: [
+                    Essentials,
+                    Paragraph,
+                    Bold,
+                    Italic,
+                    Link,
+                    Subscript,
+                    Superscript
+                ],
+                toolbar: [
+                    'bold',
+                    'italic',
+                    'subscript',
+                    'superscript',
+                    'link'
+                ],
+                licenseKey: this.editor.config.get('licenseKey') || 'GPL',
+                link: {
+                    addTargetToExternalLinks: true,
+                    decorators: {
+                        openInNewTab: {
+                            mode: 'manual',
+                            label: 'Open in a new tab',
+                            attributes: {
+                                target: '_blank',
+                                rel: 'noopener noreferrer'
+                            }
+                        }
+                    }
+                }
+            }).then((nestedEditor)=>{
+                this._actionsView.nestedEditor = nestedEditor;
+                // Add the ck-reset_all-excluded class to prevent the balloon from stripping styles
+                nestedEditor.ui.view.editable.element.classList.add('ck-reset_all-excluded');
+                // Sometimes the balloon wrapper itself strips styles from the entire nested editor structure.
+                // It's safest to also apply it to the main container element:
+                nestedEditor.ui.view.element.classList.add('ck-reset_all-excluded');
+                nestedEditor.setData(existingText);
+                nestedEditor.focus();
+            }).catch((err)=>{
+                console.error('Could not initialize nested footnote editor', err);
+            });
+        }
     }
     _hideActionsBalloon() {
         if (!this._isActionsVisible) {
@@ -546,6 +576,11 @@ class FootnotesUI extends Plugin {
         }
         this._selectedFootnote = null;
         this._balloon.remove(this._actionsView);
+        if (this._actionsView.nestedEditor) {
+            this._actionsView.nestedEditor.destroy().then(()=>{
+                this._actionsView.nestedEditor = null;
+            });
+        }
     }
     _runForSelectedFootnote(callback) {
         if (!this._selectedFootnote) {
